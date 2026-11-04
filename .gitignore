@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+config.json
+server.json
+state.json
+*.log
+*.tar.gz
+*.zip
+backups/
+.coverage
+.pytest_cache/
