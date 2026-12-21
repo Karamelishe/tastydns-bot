@@ -17,6 +17,8 @@ from collector import atomic_json, load_json
 
 CONFIG = pathlib.Path('/etc/tastydns-bot/config.json')
 STATUS = pathlib.Path('/var/lib/tastydns-monitor/status.json')
+ADDERS = pathlib.Path('/etc/tastydns-bot/domain-adders.json')
+ADD_HELP = 'Чтобы добавить домен, отправьте /add example.org и подтвердите своей командой /confirm КОД. Для отмены — /cancel.'
 HELP = ('Команды: /status /errors /security /traffic /domains\n'
         '/add DOMAIN /remove DOMAIN /confirm CODE /cancel /hosts DOMAIN /test\n'
         'Добавление разрешает весь поддоменный subtree. hosts требует конкретных имён.\n'
@@ -69,6 +71,19 @@ def admin_call(action, domain):
         return {'ok': False, 'message': 'Помощник недоступен или операция прервана. Проверьте /domains и /status.'}
 
 
+def upstream_summary(status):
+    total = status.get('upstream_errors_5m', 0)
+    lines = [f'Ошибки upstream / 5 мин: {total}']
+    routes = status.get('error_routes_5m', [])
+    if routes:
+        lines.append('IP клиента → IP сервера — ошибок')
+        lines.extend(f'{pair} — {count}' for pair, count in routes)
+    remaining = total - sum(count for _, count in routes)
+    if remaining > 0:
+        lines.append(f'Ещё ошибок без разбивки: {remaining}')
+    return '\n'.join(lines)
+
+
 def evaluate_alerts(status, state, now):
     alerts = []
     fresh = 0 <= now - status.get('generated_at', 0) <= 180
@@ -80,9 +95,9 @@ def evaluate_alerts(status, state, now):
         for name, value in status.get('services', {}).items():
             conditions['service_' + name] = (value != 'active', 'Служба ' + name + ': ' + value)
         for field, threshold, label in [('disk_pct',85,'Диск'),('memory_pct',90,'Память'),
-                                         ('ssh_failed_5m',30,'Неудачные входы SSH / 5 мин'),
-                                         ('upstream_errors_5m',10,'Ошибки upstream / 5 мин')]:
+                                         ('ssh_failed_5m',30,'Неудачные входы SSH / 5 мин')]:
             conditions[field] = (status.get(field,0) >= threshold, label + ': ' + str(status.get(field,0)))
+        conditions['upstream_errors_5m'] = (status.get('upstream_errors_5m', 0) >= 10, upstream_summary(status))
         if sample != state.get('sample'):
             streak = state.get('cpu_streak', 0) if sample - state.get('sample', sample) <= 120 else 0
             state['cpu_streak'] = streak + 1 if status.get('cpu_pct',0) >= 90 else 0
@@ -139,22 +154,29 @@ class Bot:
         message = update.get('message', {})
         owner = self.config['owner_id']
         chat = message.get('chat', {})
-        if (chat.get('type') != 'private' or type(chat.get('id')) is not int or chat.get('id') != owner
-                or type(message.get('from', {}).get('id')) is not int or message['from']['id'] != owner):
+        sender = message.get('from', {}).get('id')
+        if (chat.get('type') != 'private' or type(sender) is not int or type(chat.get('id')) is not int
+                or sender != chat['id']):
+            return []
+        is_owner = sender == owner
+        if not is_owner and sender not in self.config.get('adders', ()):
             return []
         words = str(message.get('text', '')).strip().split()
         if not words:
             return []
         command = words[0].split('@')[0].lower()
         argument = words[1] if len(words) == 2 else ''
+        if not is_owner and command not in ('/start', '/help', '/add', '/confirm', '/cancel'):
+            return ['Эта команда доступна только владельцу.']
+        pending_key = 'pending' if is_owner else f'pending_add_{sender}'
         if command in ('/add', '/remove', '/confirm', '/cancel'):
             date = message.get('date', 0)
             if not isinstance(date, (int,float)) or not -30 <= now - date <= 120:
                 return ['Сообщение устарело; отправьте команду заново.']
         if command in ('/start','/help'):
-            return [HELP]
+            return [HELP if is_owner else ADD_HELP]
         if command == '/cancel':
-            self.state['pending'] = None
+            self.state.pop(pending_key, None)
             return ['Операция отменена.']
         if command in ('/add','/remove'):
             try:
@@ -162,18 +184,22 @@ class Bot:
             except (ValueError, UnicodeError):
                 return ['Некорректный домен. Пример: /add example.org']
             code = secrets.token_hex(4)
-            self.state['pending'] = {'action': command[1:], 'domain': domain, 'code': code, 'expires': now + 120}
+            self.state[pending_key] = {'action': command[1:], 'domain': domain, 'code': code, 'expires': now + 120}
             return [f'{command[1:]} {domain}: разрешение охватывает домен и все поддомены.\nПодтвердите за 120 секунд: /confirm {code}']
         if command == '/confirm':
-            pending = self.state.get('pending')
-            if not pending or pending['expires'] < now:
-                self.state['pending'] = None
+            pending = self.state.get(pending_key)
+            if not pending or pending['expires'] < now or (not is_owner and pending['action'] != 'add'):
+                self.state.pop(pending_key, None)
                 return ['Срок подтверждения истёк или операция отсутствует.']
-            if not secrets.compare_digest(argument, pending['code']):
+            if not argument.isascii() or not secrets.compare_digest(argument, pending['code']):
                 return ['Неверный код подтверждения.']
-            self.state['pending'] = None
+            self.state.pop(pending_key, None)
             self.save()  # Consume once before privileged call, including crashes/failures.
             result = self.admin(pending['action'],pending['domain'])
+            if not is_owner:
+                if result.get('ok'):
+                    return ['Готово. Домен доступен: ' + pending['domain']]
+                return ['Добавить домен не удалось. Обратитесь к владельцу бота.']
             response = ('Готово: ' if result.get('ok') else 'Ошибка: ') + str(result.get('message','Нет ответа'))[:2500]
             if result.get('ok') and result.get('hosts'):
                 response += '\nНа клиенте вручную обновите hosts (wildcard не поддерживается):\n' + str(result['hosts'])[:900]
@@ -197,7 +223,8 @@ class Bot:
             free = round(status.get('disk_free_bytes',0)/1073741824,1)
             return [warning + f'Telegram: доступен\n{services}\nCPU: {status.get("cpu_pct","?")}% Память: {status.get("memory_pct","?")}% Диск: {status.get("disk_pct","?")}%\nДоступная память: {available} MiB; свободный диск: {free} GiB\nUptime: {int(status.get("uptime",0))} сек. TCP соединений: {status.get("connections","?")}\nСбор: {"OK" if status.get("collector_ok") else "ошибка/нет данных"}\nВнешний heartbeat: {"настроен" if self.config.get("heartbeat_url") else "не настроен"}']
         if command == '/errors':
-            return [warning + ('\n'.join(status.get('errors', [])[-6:]) or 'Последние ошибки не зарегистрированы.')]
+            recent = '\n'.join(status.get('errors', [])[-6:]) or 'Последние ошибки не зарегистрированы.'
+            return [warning + upstream_summary(status) + '\n\nПоследние записи журнала:\n' + recent]
         if command == '/security':
             events = [e['message'] for e in status.get('events',[]) if e['kind'] in ('ssh_login','config')][-5:]
             return [warning + f'Неудачных входов SSH / 5 мин: {status.get("ssh_failed_5m",0)}\n' + '\n'.join(events)]
@@ -209,8 +236,9 @@ class Bot:
             return [warning + f'За последние ~5 мин (завершённые соединения): {traffic.get("connections",0)}\nОт клиента: {traffic.get("bytes_in",0)} байт; клиенту: {traffic.get("bytes_out",0)} байт\nОшибки upstream: {status.get("upstream_errors_5m",0)}\n{top}\nIP за 5 мин: {clients}\nСейчас входящие 443: {live}\nСтатусы TCP stream не являются HTTP-статусами; содержимое TLS скрыто.']
         return ['Неизвестная команда. /help']
 
-    def send(self, text):
-        telegram_call(self.config['token'], 'sendMessage', {'chat_id': self.config['owner_id'], 'text': text[:3900]}, timeout=15)
+    def send(self, text, chat_id=None):
+        recipient = self.config['owner_id'] if chat_id is None else chat_id
+        telegram_call(self.config['token'], 'sendMessage', {'chat_id': recipient, 'text': text[:3900]}, timeout=15)
 
     def monitor(self, now):
         status = load_json(STATUS,{})
@@ -246,7 +274,7 @@ class Bot:
                 for update in updates:
                     for response in self.process(update):
                         try:
-                            self.send(response)
+                            self.send(response, update['message']['chat']['id'])
                         except RuntimeError:
                             logging.warning('Не удалось отправить ответ; команда не повторяется')
             except RuntimeError:
@@ -279,6 +307,8 @@ def main():
             logging.info('Ожидание настройки: запустите tastydns-bot-setup от root')
             announced = True
         time.sleep(30)
+    adders = load_json(ADDERS, [])
+    config['adders'] = {uid for uid in adders if type(uid) is int and uid > 0} if isinstance(adders, list) else set()
     Bot(config).run()
 
 

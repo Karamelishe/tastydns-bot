@@ -10,9 +10,11 @@
 import collections
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import time
@@ -92,6 +94,21 @@ def parse_stream(line):
                 'error': status >= 500, 'status': status}
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return None
+
+
+def error_route(line):
+    client = re.search(r', client: ([0-9a-fA-F:.]+),', line)
+    upstream = re.search(r', upstream: "(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):\d+"', line)
+
+    def address(value):
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            return '?'
+
+    source = address(client[1]) if client else '?'
+    target = address(upstream[1] or upstream[2]) if upstream else '?'
+    return f'{source} → {target}'
 
 
 def command(argv, timeout=12):
@@ -233,8 +250,8 @@ def collect(now=None):
         lines, internal['error_cursor'], truncated = read_incremental('/var/log/nginx/error.log', old.get('error_cursor', {}), 65536)
         errors = [line[:500] for line in lines if '127.0.0.1:1' not in line][-10:]
         status['errors'] += errors or old.get('errors', [])[-10:]
-        import re
         failed_connections = set()
+        routes = collections.Counter()
         for line in lines:
             if '127.0.0.1:1' in line or 'upstream' not in line:
                 continue
@@ -244,7 +261,11 @@ def collect(now=None):
                 continue
             if now - 300 <= stamp <= now + 30:
                 match = re.search(r'\*(\d+) ', line)
-                failed_connections.add(match.group(1) if match else line)
+                connection = match.group(1) if match else line
+                if connection not in failed_connections:
+                    failed_connections.add(connection)
+                    routes[error_route(line)] += 1
+        bucket['error_routes'] = dict(routes)
         bucket['upstream_errors'] = len(failed_connections)
         if truncated:
             event('truncated', 'Лимит чтения error.log; старые строки пропущены')
@@ -253,11 +274,14 @@ def collect(now=None):
     buckets.append(bucket)
     status['ssh_failed_5m'] = sum(b['ssh_failed'] for b in buckets)
     status['upstream_errors_5m'] = sum(b['upstream_errors'] for b in buckets)
+    error_routes = collections.Counter()
     snis = collections.Counter()
     clients = collections.Counter()
     for b in buckets:
+        error_routes.update(b.get('error_routes', {}))
         snis.update(b['sni'])
         clients.update(b.get('clients', {}))
+    status['error_routes_5m'] = error_routes.most_common(7)
     status['traffic_5m'] = {k: sum(b[k] for b in buckets) for k in ('connections', 'bytes_in', 'bytes_out')}
     status['traffic_5m']['top_sni'] = snis.most_common(10)
     status['traffic_5m']['top_clients'] = clients.most_common(10)

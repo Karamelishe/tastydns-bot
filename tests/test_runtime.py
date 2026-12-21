@@ -69,6 +69,48 @@ class RuntimeTests(unittest.TestCase):
             self.bot.admin_call('list','')
             self.assertEqual(run.call_args.args[0],['/usr/bin/sudo','-n','/usr/local/sbin/tastydns-admin','list'])
 
+    def test_add_only_user_has_separate_confirmation_and_no_monitor_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            def admin(action, domain):
+                calls.append((action, domain))
+                return {'ok': True}
+
+            bot = self.engine(tmp, admin)
+            bot.config['adders'] = {43}
+            def guest(command):
+                return bot.handle(self.message(command, uid=43, chat=43), 1000)
+
+            bot.handle(self.message('/remove example.org'), 1000)
+            owner_code = bot.state['pending']['code']
+            self.assertNotIn('/security', guest('/help')[0])
+            for command in ['/security', '/traffic', '/errors', '/status', '/domains', '/remove example.org']:
+                self.assertIn('владельцу', guest(command)[0])
+            guest('/confirm ' + owner_code)
+            guest('/cancel')
+            self.assertEqual(bot.state['pending']['code'], owner_code)
+            self.assertEqual(calls, [])
+            reply = guest('/add example.net')[0]
+            code = reply.split('/confirm ')[1]
+            guest('/confirm ' + code)
+            guest('/confirm ' + code)
+            bot.handle(self.message('/confirm ' + owner_code), 1000)
+            self.assertEqual(calls, [('add', 'example.net'), ('remove', 'example.org')])
+
+    def test_upstream_addresses_in_owner_alert_and_errors(self):
+        route = self.collector.error_route('recv() failed, client: 192.0.2.1, server: 192.0.2.2:443, upstream: "[2001:db8::1]:443"')
+        self.assertEqual(route, '192.0.2.1 → 2001:db8::1')
+        status = {'generated_at': 1000, 'collector_ok': True, 'upstream_errors_5m': 12,
+                  'error_routes_5m': [[route, 10]]}
+        alert = self.bot.evaluate_alerts(status, {}, 1000)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self.engine(tmp)
+            with patch.object(self.bot, 'load_json', return_value=status):
+                reply = bot.handle(self.message('/errors'), 1000)[0]
+        for text in [alert, reply]:
+            self.assertIn(route + ' — 10', text)
+            self.assertIn('без разбивки: 2', text)
+
     def test_bad_domain_and_future_message_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             bot=self.engine(tmp)
