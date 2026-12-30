@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Root once/minute collector. status.json schema v1:
  generated_at, collector_ok, boot_id, uptime, cpu_pct (interval average),
- memory_pct, memory_available_bytes, disk_pct, disk_free_bytes, services,
+ memory_pct, memory_available_bytes, disk_pct, disk_free_bytes, services, optional tunnel_connections,
  connections, incoming_443 {connections,top_clients}, ssh_failed_5m, ssh_hour, upstream_errors_5m,
  traffic_5m {connections,bytes_in,bytes_out,top_sni,top_clients}, errors (bounded strings),
  events [{id,time,kind,message}]. Internal state.json retains cursors, CPU totals,
@@ -10,6 +10,7 @@
 import collections
 import datetime
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -206,6 +207,48 @@ def ssh_hour(end):
     return {'end': end, 'text': '\n'.join(lines), 'guard': SSH_GUARD.exists()}
 
 
+def ready_connections(port):
+    """Check the local connector, not just its systemd process. Never follow redirects."""
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+    try:
+        conn.request('GET', '/ready')
+        response = conn.getresponse()
+        if response.status == 503:
+            return 0
+        if response.status == 200:
+            data = json.loads(response.read(1024))
+            count = data.get('readyConnections') if isinstance(data, dict) else None
+            if type(count) is int and count >= 0:
+                return count
+    except (OSError, http.client.HTTPException, ValueError):
+        pass
+    finally:
+        conn.close()
+    return None
+
+
+def monitored_services(config):
+    """Optional integrations are configured in server.json, independently of bot secrets."""
+    units = {name: name for name in ('nginx', 'named', 'ssh')}
+    if SSH_GUARD.exists():
+        units['fail2ban'] = 'fail2ban'
+    if config.get('dnsdist') is True:
+        units['dnsdist'] = 'dnsdist'
+    port = None
+    if 'cloudflared' in config:
+        tunnel = config['cloudflared']
+        if not isinstance(tunnel, dict):
+            raise ValueError('cloudflared')
+        unit = tunnel.get('service', 'cloudflared')
+        if not isinstance(unit, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_@.-]{0,199}', unit):
+            raise ValueError('service')
+        units['cloudflared'] = unit
+        port = tunnel.get('metrics_port')
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            raise ValueError('metrics_port')
+    return units, port
+
+
 def collect(now=None):
     now = now or time.time()
     STATE.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -243,15 +286,20 @@ def collect(now=None):
     except (OSError, ValueError, KeyError):
         failure('Не удалось прочитать системные показатели')
     status['services'] = {}
-    services = ['nginx', 'named', 'ssh']
-    if SSH_GUARD.exists():
-        services.append('fail2ban')
-    for service in services:
+    server = load_json('/etc/tastydns-bot/server.json', {})
+    try:
+        units, port = monitored_services(server.get('monitor', {}))
+    except (AttributeError, ValueError):
+        units, port = monitored_services({})
+        failure('Проверьте раздел monitor в server.json')
+    for service, unit in units.items():
         try:
-            status['services'][service] = command(['systemctl', 'show', service, '--property=ActiveState', '--value']).strip()
+            status['services'][service] = command(['systemctl', 'show', unit, '--property=ActiveState', '--value']).strip()
         except (OSError, subprocess.SubprocessError, RuntimeError):
             status['services'][service] = 'unknown'
             failure('Не удалось проверить службу ' + service)
+    if port is not None:
+        status['tunnel_connections'] = ready_connections(port)
     try:
         status['connections'] = max(0, len(command(['ss', '-Htn', 'state', 'established']).splitlines()))
     except (OSError, subprocess.SubprocessError, RuntimeError):

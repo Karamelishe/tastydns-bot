@@ -3,6 +3,8 @@
 Alert state: active condition map, last sample/boot, CPU streak, seen event IDs;
 queue bounded to 40 messages, SSH logins prioritized, persisted on retry.
 """
+import datetime
+import http.client
 import ipaddress
 import json
 import logging
@@ -11,6 +13,7 @@ import re
 import secrets
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -27,6 +30,13 @@ HELP = ('Команды: /status /errors /security /traffic /domains\n'
         'При отключении VPS уведомить может только внешний Healthchecks.')
 
 
+class TelegramError(RuntimeError):
+    """Only safe diagnostic codes. A None delay means no immediate retry."""
+    def __init__(self, code, delay=None):
+        super().__init__(code)
+        self.delay = delay
+
+
 def telegram_call(token, method, params, timeout=40):
     """Return Telegram result; never expose credential-bearing URLs in exceptions."""
     try:
@@ -40,8 +50,22 @@ def telegram_call(token, method, params, timeout=40):
         if data.get('ok') is not True:
             raise ValueError('api error')
         return data['result']
-    except Exception:
-        raise RuntimeError('Telegram API недоступен или отклонил запрос') from None
+    except urllib.error.HTTPError as error:
+        delay = 2 if 500 <= error.code < 600 else None
+        if error.code == 429:
+            try:
+                wait = json.loads(error.read(8192))['parameters']['retry_after']
+                if type(wait) is int and wait > 0 and (method == 'getUpdates' or wait <= 10):
+                    delay = wait
+            except Exception:
+                pass
+        error.close()
+        raise TelegramError(f'HTTP {error.code}', delay) from None
+    except (OSError, http.client.IncompleteRead) as error:
+        reason = getattr(error, 'reason', error)
+        raise TelegramError(type(reason).__name__, 2) from None
+    except Exception as error:
+        raise TelegramError(type(error).__name__) from None
 
 
 def valid_heartbeat(url):
@@ -139,6 +163,113 @@ def evaluate_alerts(status, state, now):
             alerts.append('Восстановлено: ' + key)
         active[key] = bool(bad)
     return alerts
+
+
+class StatusHTML(str):
+    """Only locally formatted status cards use Telegram HTML."""
+
+
+def human_uptime(seconds):
+    if not isinstance(seconds, (float, int)) or seconds < 0:
+        return '—'
+    days, remainder = divmod(int(seconds), 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes = remainder // 60
+    if days:
+        return f'{days} д {hours} ч {minutes} мин'
+    if hours:
+        return f'{hours} ч {minutes} мин'
+    return f'{minutes} мин' if minutes else f'{remainder} с'
+
+
+def status_card(status, now, heartbeat_enabled, last_heartbeat):
+    sample = status.get('generated_at', 0)
+    fresh = bool(sample) and 0 <= now - sample <= 180
+    stamp = '—'
+    if sample:
+        instant = datetime.datetime.fromtimestamp(sample, datetime.timezone.utc)
+        stamp = instant.astimezone().strftime('%d.%m %H:%M %z')
+    services = status.get('services', {})
+    channels = status.get('tunnel_connections')
+    problems = []
+
+    def service(key, title):
+        state = services.get(key)
+        if not fresh:
+            return '⚪ ' + title
+        if state != 'active':
+            problems.append(title)
+            return ('⚪ ' if state in (None, 'unknown') else '🔴 ') + title
+        return '🟢 ' + title
+
+    web = [service('nginx', 'NGINX'), service('named', 'BIND')]
+    if 'dnsdist' in services:
+        web.append(service('dnsdist', 'dnsdist'))
+    access = [service('ssh', 'SSH')]
+    if 'fail2ban' in services:
+        access.append(service('fail2ban', 'Fail2ban'))
+    access.append('🟢 Telegram')
+    lines = ['   '.join(web), '   '.join(access)]
+    if 'cloudflared' in services:
+        tunnel = service('cloudflared', 'cloudflared')
+        if fresh and services['cloudflared'] == 'active' and 'tunnel_connections' in status:
+            if not channels:
+                problems.append('tunnel')
+                tunnel = '🔴 cloudflared · нет связи' if channels == 0 else '🟡 cloudflared · нет данных'
+            else:
+                tunnel += f' · активных каналов {int(channels)}'
+        lines.append(tunnel)
+    service_text = '\n'.join(lines)
+
+    def usage(key, label, limit):
+        pct = status.get(key + '_pct')
+        if pct is None:
+            problems.append(key)
+            return f'<code>{label}  —</code>'
+        high = pct >= limit
+        if high:
+            problems.append(key)
+        filled, half = divmod(min(20, max(0, round(pct / 5))), 2)
+        bar = ('█' * filled + '▌' * half).ljust(10, '░')
+        return f'<code>{label:<4} {bar} {pct:5.1f}%</code>' + (' ⚠️' if high else '')
+
+    cpu = usage('cpu', 'CPU', 90)
+    ram = usage('memory', 'RAM', 90)
+    disk = usage('disk', 'Диск', 85)
+    available = status.get('memory_available_bytes')
+    free = status.get('disk_free_bytes')
+    memory_text = f'{available / 2**20:.0f} МиБ' if available is not None else '—'
+    disk_text = f'{free / 2**30:.1f} ГиБ' if free is not None else '—'
+    tcp = status.get('connections')
+    https = status.get('incoming_443', {}).get('connections')
+    errors = status.get('upstream_errors_5m')
+    def count(value):
+        return str(int(value)) if value is not None else '—'
+
+    heartbeat = 'выключен'
+    if heartbeat_enabled:
+        age = int(now - last_heartbeat) if last_heartbeat else -1
+        heartbeat = f'{age} с назад' if 0 <= age <= 180 else '⚠️ нет свежего сигнала'
+        if not 0 <= age <= 180:
+            problems.append('heartbeat')
+    collection = 'устарел' if not fresh else ('OK' if status.get('collector_ok') else 'ошибка')
+    if not fresh:
+        headline = '⚪ Данные устарели' if sample else '⚪ Нет данных'
+    elif (problems or collection != 'OK' or status.get('transaction_pending')
+          or None in (tcp, https, errors, available, free) or errors >= 10):
+        headline = '🟠 Требует внимания'
+    else:
+        headline = '🟢 Всё в норме'
+    return StatusHTML(
+        f'<b>TastyDNS  ·  {headline}</b>\n'
+        f'⏱ Аптайм  {human_uptime(status.get("uptime"))}\n\n'
+        f'🖥 <b>Ресурсы</b>\n{cpu}\n{ram}\n{disk}\n'
+        f'Доступно {memory_text} RAM · {disk_text} на диске\n\n'
+        f'🛡 <b>Службы и доступ</b>\n{service_text}\n\n'
+        f'🌐 <b>Соединения</b>\nTCP всего {count(tcp)} · на порт 443 — {count(https)}\n'
+        f'Ошибок upstream за 5 мин — {count(errors)}' + (' ⚠️' if (errors or 0) >= 10 else '') +
+        f'\n\n📡 Сбор {collection} · Heartbeat {heartbeat}\n'
+        f'<i>Снимок {stamp}</i>')
 
 
 class Bot:
@@ -248,10 +379,7 @@ class Bot:
         fresh = 0 <= now - status.get('generated_at',0) <= 180
         warning = '' if fresh else '⚠ Данные монитора устарели.\n'
         if command in ('/status','/test'):
-            services = ', '.join(f'{k}: {v}' for k,v in status.get('services',{}).items())
-            available = round(status.get('memory_available_bytes',0)/1048576)
-            free = round(status.get('disk_free_bytes',0)/1073741824,1)
-            return [warning + f'Telegram: доступен\n{services}\nCPU: {status.get("cpu_pct","?")}% Память: {status.get("memory_pct","?")}% Диск: {status.get("disk_pct","?")}%\nДоступная память: {available} MiB; свободный диск: {free} GiB\nUptime: {int(status.get("uptime",0))} сек. TCP соединений: {status.get("connections","?")}\nСбор: {"OK" if status.get("collector_ok") else "ошибка/нет данных"}\nВнешний heartbeat: {"настроен" if self.config.get("heartbeat_url") else "не настроен"}']
+            return [status_card(status, now, bool(self.config.get('heartbeat_url')), self.state.get('last_heartbeat'))]
         if command == '/errors':
             recent = '\n'.join(status.get('errors', [])[-6:]) or 'Последние ошибки не зарегистрированы.'
             return [warning + upstream_summary(status) + '\n\nПоследние записи журнала:\n' + recent]
@@ -269,7 +397,25 @@ class Bot:
 
     def send(self, text, chat_id=None):
         recipient = self.config['owner_id'] if chat_id is None else chat_id
-        telegram_call(self.config['token'], 'sendMessage', {'chat_id': recipient, 'text': text[:3900]}, timeout=15)
+        params = {'chat_id': recipient, 'text': text[:3900]}
+        if isinstance(text, StatusHTML):
+            params['parse_mode'] = 'HTML'
+        telegram_call(self.config['token'], 'sendMessage', params, timeout=15)
+
+    def reply(self, text, chat_id):
+        # Retry only the already rendered reply, never the command itself.
+        for attempt in range(2):
+            try:
+                self.send(text, chat_id)
+            except TelegramError as error:
+                if attempt or error.delay is None:
+                    logging.warning('Telegram: ответ не отправлен (%s)', error)
+                    return
+                logging.warning('Telegram: повтор отправки через %s с (%s)', error.delay, error)
+                time.sleep(error.delay)
+            else:
+                logging.info('Telegram: ответ принят API, попытка %d', attempt + 1)
+                return
 
     def monitor(self, now):
         status = load_json(STATUS,{})
@@ -295,10 +441,12 @@ class Bot:
         self.state['last_send'] = now
         try:
             self.send(queue[0])
-        except RuntimeError:
-            logging.warning('Не удалось отправить уведомление; повтор позже')
+        except RuntimeError as error:
+            code = str(error) if isinstance(error, TelegramError) else 'RuntimeError'
+            logging.warning('Не удалось отправить уведомление (%s); повтор позже', code)
         else:
             queue.pop(0)
+            logging.info('Telegram: уведомление принято API')
         self.save()
 
     def run(self):
@@ -310,13 +458,13 @@ class Bot:
                 polling_ok = True
                 for update in updates:
                     for response in self.process(update):
-                        try:
-                            self.send(response, update['message']['chat']['id'])
-                        except RuntimeError:
-                            logging.warning('Не удалось отправить ответ; команда не повторяется')
+                        self.reply(response, update['message']['chat']['id'])
+            except TelegramError as error:
+                logging.warning('Telegram polling временно недоступен (%s)', error)
+                time.sleep(error.delay or 10)
             except RuntimeError:
-                logging.warning('Telegram polling временно недоступен')
-                time.sleep(10)
+                logging.warning('Ошибка обработки команды; команда не повторяется')
+                time.sleep(2)
             now = time.time()
             status = self.monitor(now)
             self.flush_alerts(now)

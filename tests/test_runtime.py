@@ -1,9 +1,12 @@
 import importlib
+import io
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
+import urllib.error
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -26,6 +29,86 @@ class RuntimeTests(unittest.TestCase):
 
     def engine(self, tmp, admin=None):
         return self.bot.Bot({'token': '123:SECRET', 'owner_id': 42}, pathlib.Path(tmp), admin=admin or (lambda a,d: {'ok': True, 'message': 'done'}))
+
+    def test_status_and_test_render_html_only_for_owner_cards(self):
+        snapshot = dict(generated_at=990, collector_ok=True, uptime=90060, cpu_pct=5,
+                        memory_pct=30, disk_pct=40, memory_available_bytes=700*2**20,
+                        disk_free_bytes=5*2**30, connections=15, incoming_443={'connections': 6},
+                        upstream_errors_5m=0, services=dict.fromkeys(('nginx','named','ssh'), 'active'))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.bot, 'telegram_call') as send:
+            engine = self.engine(tmp)
+            with patch.object(self.bot, 'load_json', return_value=snapshot):
+                card = engine.handle(self.message('/status'), 1000)[0]
+                self.assertEqual(card, engine.handle(self.message('/test'), 1000)[0])
+            ET.fromstring('<root>' + card + '</root>')
+            self.assertIn('Всё в норме', card)
+            self.assertIn('1 д 1 ч 1 мин', card)
+            for name in ('cloudflared', 'dnsdist', 'Fail2ban'):
+                self.assertNotIn(name, card)
+            engine.send(card)
+            self.assertEqual(send.call_args.args[2]['parse_mode'], 'HTML')
+            engine.send('log <untrusted>')
+            self.assertNotIn('parse_mode', send.call_args.args[2])
+            snapshot['services'].update(cloudflared='active', dnsdist='active', fail2ban='active')
+            def render(**changes):
+                return self.bot.status_card(dict(snapshot, **changes), 1000, True, 980)
+            self.assertIn('активных каналов 4', render(tunnel_connections=4))
+            self.assertIn('нет связи', render(tunnel_connections=0))
+            self.assertIn('нет данных', render(tunnel_connections=None))
+            self.assertIn('устарели', render(generated_at=700))
+            self.assertIn('Требует внимания', render(disk_pct=86))
+            self.assertIn('Нет данных', self.bot.status_card({}, 1000, False, None))
+
+    def test_optional_monitoring_and_local_readiness(self):
+        with patch.object(self.collector, 'SSH_GUARD') as guard:
+            guard.exists.return_value = False
+            units, port = self.collector.monitored_services({})
+            self.assertEqual(set(units), {'nginx', 'named', 'ssh'})
+            self.assertIsNone(port)
+            guard.exists.return_value = True
+            units, port = self.collector.monitored_services({
+                'dnsdist': True, 'cloudflared': {'service': 'ssh-tunnel', 'metrics_port': 20241}})
+            self.assertEqual(units['cloudflared'], 'ssh-tunnel')
+            self.assertIn('fail2ban', units)
+            self.assertIn('dnsdist', units)
+            self.assertEqual(port, 20241)
+            for invalid in ({'service':'--help'}, {'metrics_port':False}, {'metrics_port':65536}):
+                with self.assertRaises(ValueError):
+                    self.collector.monitored_services({'cloudflared': invalid})
+        with patch.object(self.collector.http.client, 'HTTPConnection') as conn:
+            response = conn.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b'{"readyConnections":4}'
+            self.assertEqual(self.collector.ready_connections(port), 4)
+            conn.assert_called_once_with('127.0.0.1', port, timeout=1)
+            conn.return_value.request.assert_called_once_with('GET', '/ready')
+            response.status = 503
+            self.assertEqual(self.collector.ready_connections(port), 0)
+            response.status = 302
+            self.assertIsNone(self.collector.ready_connections(port))
+            conn.return_value.request.side_effect = TimeoutError()
+            self.assertIsNone(self.collector.ready_connections(port))
+
+    def test_retry_telegram_reply_only_on_transient_errors(self):
+        def http_error(code, seconds=3):
+            payload = json.dumps({'parameters': {'retry_after': seconds}}).encode()
+            return urllib.error.HTTPError('https://api.telegram.org/bot123:SECRET', code,
+                                          'SECRET', {}, io.BytesIO(payload))
+        for error, delay in [(TimeoutError('SECRET'), 2), (http_error(503), 2),
+                             (http_error(429), 3), (http_error(429, 60), None),
+                             (http_error(403), None)]:
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(self.bot.urllib.request, 'urlopen', side_effect=error) as call, \
+                    patch.object(self.bot.time, 'sleep') as sleep, self.assertLogs(level='WARNING') as logs:
+                self.engine(tmp).reply('PRIVATE', 42)
+                self.assertEqual(call.call_count, 2 if delay else 1)
+                if delay:
+                    sleep.assert_called_once_with(delay)
+                    self.assertEqual(call.call_args_list[0].args[0].data, call.call_args_list[1].args[0].data)
+                else:
+                    sleep.assert_not_called()
+                self.assertNotIn('SECRET', str(logs.output))
+                self.assertNotIn('PRIVATE', str(logs.output))
 
     def test_authorization_and_stale_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
