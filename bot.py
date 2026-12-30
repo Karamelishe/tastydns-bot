@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Private Telegram operator. Durable offsets and one-use confirmations precede mutation.
 Alert state: active condition map, last sample/boot, CPU streak, seen event IDs;
-queue bounded to 40 messages, delivery at most one per minute, persisted on retry.
+queue bounded to 40 messages, SSH logins prioritized, persisted on retry.
 """
+import ipaddress
 import json
 import logging
 import pathlib
@@ -13,7 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from collector import atomic_json, load_json
+from collector import SSH_GUARD, atomic_json, load_json
 
 CONFIG = pathlib.Path('/etc/tastydns-bot/config.json')
 STATUS = pathlib.Path('/var/lib/tastydns-monitor/status.json')
@@ -71,6 +72,19 @@ def admin_call(action, domain):
         return {'ok': False, 'message': 'Помощник недоступен или операция прервана. Проверьте /domains и /status.'}
 
 
+def unban_ssh(address):
+    try:
+        result = subprocess.run(['/usr/bin/sudo', '-n', str(SSH_GUARD)],
+                                input=address + '\n', timeout=20, text=True, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return 'Не удалось проверить результат разблокировки. Повторите /unban позже.'
+    if result.returncode:
+        return 'Не удалось подтвердить снятие всех SSH-банов. Проверьте Fail2ban.'
+    if not result.stdout.strip():
+        return f'У {address} нет активного SSH-бана.'
+    return f'С {address} снят SSH-бан ({result.stdout.strip()}).'
+
+
 def upstream_summary(status):
     total = status.get('upstream_errors_5m', 0)
     lines = [f'Ошибки upstream / 5 мин: {total}']
@@ -94,8 +108,7 @@ def evaluate_alerts(status, state, now):
         conditions['transaction'] = (status.get('transaction_pending',False), 'Операция настройки доменов не завершена: требуется проверка root')
         for name, value in status.get('services', {}).items():
             conditions['service_' + name] = (value != 'active', 'Служба ' + name + ': ' + value)
-        for field, threshold, label in [('disk_pct',85,'Диск'),('memory_pct',90,'Память'),
-                                         ('ssh_failed_5m',30,'Неудачные входы SSH / 5 мин')]:
+        for field, threshold, label in [('disk_pct',85,'Диск'),('memory_pct',90,'Память')]:
             conditions[field] = (status.get(field,0) >= threshold, label + ': ' + str(status.get(field,0)))
         conditions['upstream_errors_5m'] = (status.get('upstream_errors_5m', 0) >= 10, upstream_summary(status))
         if sample != state.get('sample'):
@@ -118,6 +131,7 @@ def evaluate_alerts(status, state, now):
             seen.add(event['id'])
         state['seen'] = recent[-200:]
     active = state.setdefault('active', {})
+    active.pop('ssh_failed_5m', None)
     for key, (bad, message) in conditions.items():
         if bad and not active.get(key):
             alerts.append('⚠ ' + message)
@@ -169,15 +183,29 @@ class Bot:
         if not is_owner and command not in ('/start', '/help', '/add', '/confirm', '/cancel'):
             return ['Эта команда доступна только владельцу.']
         pending_key = 'pending' if is_owner else f'pending_add_{sender}'
-        if command in ('/add', '/remove', '/confirm', '/cancel'):
+        if command in ('/add', '/remove', '/unban', '/confirm', '/cancel'):
             date = message.get('date', 0)
             if not isinstance(date, (int,float)) or not -30 <= now - date <= 120:
                 return ['Сообщение устарело; отправьте команду заново.']
         if command in ('/start','/help'):
-            return [HELP if is_owner else ADD_HELP]
+            if not is_owner:
+                return [ADD_HELP]
+            return [HELP + ('\n/unban IP — снять SSH-бан с одного адреса, затем /confirm КОД' if SSH_GUARD.exists() else '')]
         if command == '/cancel':
             self.state.pop(pending_key, None)
             return ['Операция отменена.']
+        if command == '/unban' and is_owner:
+            if not SSH_GUARD.exists():
+                return ['Для /unban подключите Fail2ban по инструкции в README.']
+            try:
+                address = ipaddress.ip_address(argument)
+                if '%' in argument or address.is_multicast or address.is_unspecified or address.is_loopback:
+                    raise ValueError
+            except ValueError:
+                return ['Укажите один внешний IP без порта или маски. Пример: /unban 192.0.2.123']
+            code = secrets.token_hex(4)
+            self.state[pending_key] = {'action': 'unban', 'ip': str(address), 'code': code, 'expires': now + 120}
+            return [f'Снять блокировку SSH для {address} в обоих правилах Fail2ban?\nПодтвердите за 120 секунд: /confirm {code}']
         if command in ('/add','/remove'):
             try:
                 domain = normalize(argument)
@@ -195,6 +223,8 @@ class Bot:
                 return ['Неверный код подтверждения.']
             self.state.pop(pending_key, None)
             self.save()  # Consume once before privileged call, including crashes/failures.
+            if pending['action'] == 'unban' and is_owner:
+                return [unban_ssh(pending['ip'])]
             result = self.admin(pending['action'],pending['domain'])
             if not is_owner:
                 if result.get('ok'):
@@ -227,7 +257,8 @@ class Bot:
             return [warning + upstream_summary(status) + '\n\nПоследние записи журнала:\n' + recent]
         if command == '/security':
             events = [e['message'] for e in status.get('events',[]) if e['kind'] in ('ssh_login','config')][-5:]
-            return [warning + f'Неудачных входов SSH / 5 мин: {status.get("ssh_failed_5m",0)}\n' + '\n'.join(events)]
+            report = status.get('ssh_hour', {}).get('text') or 'За прошлый час сводки нет.'
+            return [warning + f'Неудачных входов SSH / 5 мин: {status.get("ssh_failed_5m",0)}\n' + report + '\n\n' + '\n'.join(events)]
         if command == '/traffic':
             traffic = status.get('traffic_5m',{})
             top = '\n'.join(f'{host}: {count}' for host,count in traffic.get('top_sni',[]))
@@ -244,16 +275,22 @@ class Bot:
         status = load_json(STATUS,{})
         alerts = evaluate_alerts(status, self.state.setdefault('alerts',{}), now)
         queue = self.state.setdefault('queue',[])
+        obsolete = ('🛡 SSH • ', '⚠ Неудачные входы SSH / 5 мин:', 'Восстановлено: ssh_failed_5m')
+        queue[:] = [msg for msg in queue if not msg.startswith(obsolete)]
         for alert in alerts:
             if alert not in queue:
                 queue.append(alert[:1500])
         self.state['queue'] = queue[-40:]
+        self.state['queue'].sort(key=lambda msg: not msg.startswith('Успешный вход SSH'))
         self.save()
         return status
 
     def flush_alerts(self, now):
         queue = self.state.setdefault('queue',[])
-        if not queue or now - self.state.get('last_send',0) < 60:
+        if not queue:
+            return
+        interval = 3 if queue[0].startswith('Успешный вход SSH') else 60
+        if now - self.state.get('last_send',0) < interval:
             return
         self.state['last_send'] = now
         try:

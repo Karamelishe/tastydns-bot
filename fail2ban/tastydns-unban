@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -I
+import ipaddress
+import subprocess
+import sys
+import syslog
+
+
+def fail2ban(*args):
+    return subprocess.check_output(['/usr/bin/fail2ban-client', *args],
+                                   text=True, timeout=3).strip()
+
+
+def main():
+    raw = sys.stdin.read(65).strip()
+    if len(sys.argv) != 1 or '%' in raw:
+        return 2
+    address = ipaddress.ip_address(raw)
+    if address.is_loopback or address.is_multicast or address.is_unspecified:
+        return 2
+    ip = str(address)
+    removed = []
+    for jail in ('sshd', 'sshd-invalid-user'):
+        state = fail2ban('get', jail, 'banned', ip)
+        if state == '0':
+            continue
+        if state != '1':
+            return 1
+        fail2ban('set', jail, 'unbanip', ip)
+        if fail2ban('get', jail, 'banned', ip) != '0':
+            return 1
+        syslog.syslog(syslog.LOG_NOTICE, f'TastyDNS SSH unban {ip} jail={jail}')
+        removed.append(jail)
+    print(', '.join(removed))
+    return 0
+
+
+try:
+    sys.exit(main())
+except (ValueError, OSError, subprocess.SubprocessError):
+    sys.exit(1)

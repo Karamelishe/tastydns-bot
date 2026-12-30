@@ -2,7 +2,7 @@
 """Root once/minute collector. status.json schema v1:
  generated_at, collector_ok, boot_id, uptime, cpu_pct (interval average),
  memory_pct, memory_available_bytes, disk_pct, disk_free_bytes, services,
- connections, incoming_443 {connections,top_clients}, ssh_failed_5m, upstream_errors_5m,
+ connections, incoming_443 {connections,top_clients}, ssh_failed_5m, ssh_hour, upstream_errors_5m,
  traffic_5m {connections,bytes_in,bytes_out,top_sni,top_clients}, errors (bounded strings),
  events [{id,time,kind,message}]. Internal state.json retains cursors, CPU totals,
  journal cursor, fingerprints and 5-minute aggregate buckets (bounded IP counts).
@@ -20,6 +20,7 @@ import subprocess
 import time
 
 STATE = pathlib.Path('/var/lib/tastydns-monitor')
+SSH_GUARD = pathlib.Path('/usr/local/sbin/tastydns-unban')
 STREAM = pathlib.Path('/var/log/nginx/tastydns-stream.log')
 WATCHED = ['/etc/nginx/nginx.conf', '/etc/nginx/modules-enabled', '/etc/bind/named.conf',
            '/etc/bind/named.conf.local', '/etc/bind/named.conf.options', '/etc/ssh/sshd_config',
@@ -132,6 +133,79 @@ def fingerprint():
     return values
 
 
+def ssh_hour(end):
+    start = end - 3600
+    pattern = r'^(Invalid user |Failed (password|publickey) |Accepted (password|publickey) |.+authentication failure;)'
+    output = subprocess.check_output(
+        ['journalctl', '-q', '--no-pager', '-o', 'cat', '-u', 'ssh.service', '-u', 'sshd.service',
+         '--since', f'@{start}', '--until', f'@{end - 1}.999999', '-n', '10000', '-g', pattern],
+        timeout=10, text=True, errors='replace')
+    clients = set()
+    networks = collections.Counter()
+    failed = success = 0
+    rows = output.splitlines()
+    for row in rows:
+        if row.startswith('Accepted '):
+            success += 1
+            continue
+        failed += 1
+        match = re.search(r' from ([\da-fA-F:.]+) port \d+(?: ssh\d.*)?$', row) or re.search(r'\brhost=([\da-fA-F:.]+)\b', row)
+        if match:
+            try:
+                addr = ipaddress.ip_address(match[1])
+            except ValueError:
+                continue
+            clients.add(addr)
+            network = ipaddress.ip_network((addr, 24 if addr.version == 4 else 64), strict=False)
+            networks[str(network)] += 1
+
+    first = datetime.datetime.fromtimestamp(start).strftime('%Y-%m-%d %H:%M:%S')
+    local_end = datetime.datetime.fromtimestamp(end).astimezone()
+    last = local_end.strftime('%Y-%m-%d %H:%M:%S')
+    recent = set()
+    partial = len(rows) == 10000
+    has_log = False
+    for path in (pathlib.Path('/var/log/fail2ban.log.1'), pathlib.Path('/var/log/fail2ban.log')):
+        if not SSH_GUARD.exists() or not path.exists():
+            continue
+        has_log = True
+        if path.stat().st_mtime < start:
+            continue
+        with path.open('rb') as log:
+            offset = max(0, path.stat().st_size - 4194304)
+            log.seek(offset)
+            if offset:
+                log.readline()
+                partial |= log.peek(19)[:19] >= first.encode()
+            for raw in log:
+                if b'] Ban ' not in raw:
+                    continue
+                line = raw.decode(errors='replace')
+                if first <= line[:19] < last:
+                    match = re.search(r'\[sshd(?:-invalid-user)?\]\s+Ban ([\da-fA-F:.]+)\s*$', line)
+                    if match:
+                        recent.add(match[1])
+    lines = [f'🛡 SSH • {first[8:10]}.{first[5:7]} {first[11:16]}–{last[11:16]} ({local_end:%Z})',
+             f'Неудачных входов: {failed}', f'Уникальных IP: {len(clients)}',
+             f'Успешных входов: {success}']
+    if SSH_GUARD.exists():
+        active = set()
+        try:
+            for jail in ('sshd', 'sshd-invalid-user'):
+                active.update(command(['/usr/bin/fail2ban-client', 'get', jail, 'banip'], timeout=4).split())
+            total = str(len(active))
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            total = 'нет данных'
+        bans = len(recent) if has_log else 'нет данных'
+        lines.extend([f'Заблокировано IP за час: {bans}', f'В бане на момент сводки: {total}'])
+    if networks:
+        lines.append('Основные подсети по числу отказов:')
+        lines.extend(f'{net} — {n}' for net, n in networks.most_common(5))
+    if partial:
+        lines.append('Достигнут лимит чтения журнала. Сводка неполная.')
+    return {'end': end, 'text': '\n'.join(lines), 'guard': SSH_GUARD.exists()}
+
+
 def collect(now=None):
     now = now or time.time()
     STATE.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -169,7 +243,10 @@ def collect(now=None):
     except (OSError, ValueError, KeyError):
         failure('Не удалось прочитать системные показатели')
     status['services'] = {}
-    for service in ('nginx', 'named', 'ssh'):
+    services = ['nginx', 'named', 'ssh']
+    if SSH_GUARD.exists():
+        services.append('fail2ban')
+    for service in services:
         try:
             status['services'][service] = command(['systemctl', 'show', service, '--property=ActiveState', '--value']).strip()
         except (OSError, subprocess.SubprocessError, RuntimeError):
@@ -189,6 +266,15 @@ def collect(now=None):
         status['incoming_443'] = {'connections': len(live), 'top_clients': clients.most_common(10)}
     except (OSError, subprocess.SubprocessError, RuntimeError):
         status['incoming_443'] = {}
+    local = time.localtime(now)
+    end = int(now) - local.tm_min * 60 - local.tm_sec
+    try:
+        previous = old.get('ssh_hour', {})
+        if previous.get('end') != end or previous.get('guard') != SSH_GUARD.exists():
+            internal['ssh_hour'] = ssh_hour(end)
+        status['ssh_hour'] = internal['ssh_hour']
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        failure('Не удалось собрать сводку SSH')
     buckets = [b for b in old.get('buckets', []) if now - 300 < b['time'] <= now + 30][-5:]
     bucket = {'time': now, 'ssh_failed': 0, 'upstream_errors': 0, 'connections': 0,
               'bytes_in': 0, 'bytes_out': 0, 'sni': {}, 'clients': {}}

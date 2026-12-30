@@ -111,6 +111,48 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn(route + ' — 10', text)
             self.assertIn('без разбивки: 2', text)
 
+    def test_unban_requires_private_owner_confirmation_for_one_ip(self):
+        helper = ROOT / 'fail2ban' / 'tastydns-unban'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.bot.subprocess, 'run') as invoke, \
+                patch.object(self.bot, 'SSH_GUARD', helper):
+            bot = self.engine(tmp)
+            bot.config['adders'] = {43}
+            command = '/unban 192.0.2.123'
+            def ask(text, uid=42, now=1000):
+                return bot.handle(self.message(text, uid=uid, chat=uid, date=now), now)[0]
+            self.assertIn('владельцу', ask(command, 43))
+            self.assertEqual(bot.handle(self.message(command, kind='group'), 1000), [])
+            for value in ('all', '192.0.2.0/24', '--all', '192.0.2.123 extra', 'fe80::a%1', 'example.org'):
+                ask('/unban ' + value)
+                self.assertFalse(bot.state.get('pending'))
+            confirm = '/confirm ' + ask(command).split('/confirm ')[1]
+            ask(confirm, 43)
+            ask(confirm, now=1121)
+            invoke.assert_not_called()
+            invoke.return_value.returncode = 0
+            invoke.return_value.stdout = 'sshd\n'
+            confirm = '/confirm ' + ask(command).split('/confirm ')[1]
+            ask(confirm)
+            ask(confirm)
+            invoke.assert_called_once()
+            self.assertEqual(invoke.call_args.args[0], ['/usr/bin/sudo', '-n', str(helper)])
+            self.assertEqual(invoke.call_args.kwargs['input'], '192.0.2.123\n')
+
+    def test_security_report_is_private_and_never_queued(self):
+        status = {'generated_at': 1000, 'collector_ok': True, 'ssh_failed_5m': 51,
+                  'ssh_hour': {'end': 900, 'text': '🛡 SSH • report'},
+                  'events': [{'kind':'ssh_login', 'id':'a', 'time':999, 'message':'Успешный вход SSH'}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            bot = self.engine(tmp)
+            bot.config['adders'] = {43}
+            bot.state['queue'] = ['🛡 SSH • old', 'Восстановлено: ssh_failed_5m', 'disk']
+            with patch.object(self.bot, 'load_json', return_value=status):
+                self.assertIn('report', bot.handle(self.message('/security'), 1000)[0])
+                self.assertNotIn('report', bot.handle(self.message('/security', uid=43, chat=43), 1000)[0])
+                bot.monitor(1000)
+                bot.monitor(1001)
+            self.assertEqual(bot.state['queue'], ['Успешный вход SSH', 'disk'])
+
     def test_bad_domain_and_future_message_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             bot=self.engine(tmp)
@@ -164,7 +206,7 @@ class RuntimeTests(unittest.TestCase):
         status={'generated_at':1000,'collector_ok':True,'boot_id':'boot1','services':{'nginx':'active','named':'active','ssh':'active'},'disk_pct':10,'memory_pct':10,'cpu_pct':95,'ssh_failed_5m':30,'upstream_errors_5m':10,'events':[]}
         state={}
         first=self.bot.evaluate_alerts(status,state,1000)
-        self.assertTrue(any('SSH' in s for s in first))
+        self.assertFalse(any('SSH' in s for s in first))
         self.assertTrue(any('upstream' in s for s in first))
         self.assertFalse(any('CPU' in s for s in first))
         self.assertEqual(self.bot.evaluate_alerts(status,state,1001),[])
@@ -223,7 +265,8 @@ class RegressionTests(unittest.TestCase):
             import types
             fake_group=types.SimpleNamespace(getgrnam=lambda _: types.SimpleNamespace(gr_gid=0))
             with patch.object(self.collector,'STATE',directory), patch.object(self.collector,'command',command), patch.object(self.collector,'fingerprint',return_value={}), patch.dict(sys.modules,{'grp':fake_group}), patch.object(self.collector.os,'chown',create=True):
-                self.collector.collect(1000)
+                with patch.object(self.collector, 'ssh_hour', return_value={}):
+                    self.collector.collect(1000)
             self.assertEqual(len(journal_calls),2)
 
 class LifecycleTests(unittest.TestCase):

@@ -1,0 +1,27 @@
+[sshd]
+enabled = true
+backend = systemd
+filter = sshd[mode=normal,publickey=any]
+ignoreregex = ^.*(?:Invalid user |Failed (?:publickey|password) for invalid user ).* from \S+ port \d+(?: .*)?$
+port = @SSH_PORT@
+protocol = tcp
+banaction = nftables[type=multiport]
+maxretry = 3
+findtime = 15m
+bantime = 1h
+bantime.increment = true
+bantime.multipliers = 1 24 168
+bantime.maxtime = 7d
+
+[sshd-invalid-user]
+enabled = true
+backend = systemd
+filter = tastydns-invalid-user
+port = @SSH_PORT@
+protocol = tcp
+banaction = nftables[type=multiport]
+usedns = no
+maxretry = 1
+findtime = 10m
+bantime = 24h
+bantime.increment = false
